@@ -2,6 +2,8 @@
 
 OSINT-style live wallpaper in one HTML file. It shows earthquakes (USGS), disaster alerts (GDACS),
 exchange rates (ECB via Frankfurter) and weather (Open-Meteo), fetched once a day. No API keys, no tracking.
+The default version also draws tectonic plate boundaries from Bird (2003), PB2002 model, via
+[fraxen/tectonicplates](https://github.com/fraxen/tectonicplates) (Open Data Commons Attribution License 1.0).
 
 ## Versions
 

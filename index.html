@@ -9,6 +9,7 @@
   Data refresh: once per 24h per feed (failed feeds retry after 30 min). No animation loop:
   the only recurring work is a once-a-minute clock update, so battery cost stays near zero.
   Feeds (no API key): USGS earthquakes, GDACS disaster alerts, Frankfurter (ECB FX), Open-Meteo.
+  Plate boundaries: Bird (2003) PB2002 via github.com/fraxen/tectonicplates (ODC-BY 1.0), loaded once and cached.
   Layout leaves the desktop-icon areas black (see the keep-out variables in :root).
 -->
 <style>
@@ -229,8 +230,7 @@ body { font-size: clamp(11px, .8vw, 14px); line-height: 1.4; letter-spacing: .02
 </div>
 <div id="opcon"></div>
 
-<script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
+<!-- d3 + topojson-client are loaded by startMap() (CFG.url.d3 / CFG.url.topojson) so a failed load can be retried -->
 <script>
 (() => {
   "use strict";
@@ -254,7 +254,7 @@ body { font-size: clamp(11px, .8vw, 14px); line-height: 1.4; letter-spacing: .02
   // cities = order (first is home: blue, big clock); extra = per-city additions (badge = red mark after the map
   // label, msg = tooltip on hovering that label); vars = CSS layout variables that replace the :root ones.
   const PROFILES = {
-    default: { cities: ["IRV", "SEL", "RTM"], extra: { SEL: { badge: "♥" } }, vars: {} },
+    default: { cities: ["IRV", "SEL", "RTM"], extra: { SEL: { badge: "♥" } }, vars: {}, plates: true }, // plates: faint plate boundaries
     seoul: {
       cities: ["SEL", "IRV", "RTM"],
       extra: { IRV: { badge: "♥", msg: "오늘도 화이팅! 사룽해~" } },
@@ -276,6 +276,7 @@ body { font-size: clamp(11px, .8vw, 14px); line-height: 1.4; letter-spacing: .02
   const CFG = {
     refreshMs: DAY,          // each feed refreshes once per 24h
     retryMs: 30 * 60e3,      // a failed feed retries after 30 min
+    mapRetryMs: 2 * 60e3,    // a failed map start retries after 2 min (and right away when the browser goes online)
     latRange: [-56, 78],     // map crop (drops Antarctica / far Arctic)
     // Thresholds for the red OPCON line. DEFCON follows world hazards, INFOCON follows how old our data is.
     alert: {
@@ -289,7 +290,11 @@ body { font-size: clamp(11px, .8vw, 14px); line-height: 1.4; letter-spacing: .02
     },
     cities: PROFILE.cities.map((id) => ({ ...CITY[id], ...(PROFILE.extra[id] || {}) })), // first = home (blue)
     url: {
+      d3: "https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js",
+      topojson: "https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js",
       land: "https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/land-110m.json",
+      // Plate boundaries: Bird (2003) PB2002 model, GeoJSON by fraxen/tectonicplates (ODC-BY 1.0), pinned commit.
+      plates: "https://cdn.jsdelivr.net/gh/fraxen/tectonicplates@339b0c56563c118307b1f4542703047f5f698fae/GeoJSON/PB2002_boundaries.json",
       quakes: "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_week.geojson",
       // GDACS SEARCH returns only Orange/Red unless alertlevel is given, and caps results at 100,
       // so green events (mostly small wildfires) would crowd out everything else. Two queries instead:
@@ -458,6 +463,47 @@ body { font-size: clamp(11px, .8vw, 14px); line-height: 1.4; letter-spacing: .02
   const map = { proj: null, W: 0, H: 0, land: null, box: null };
   let mapStatus = null;
 
+  // The map needs d3 + topojson-client from the CDN. Right after login the network is often not up yet
+  // (seen 2026-12-13: Lively loaded the page at 16:14:56, Wi-Fi connected at 16:16:15), and with plain
+  // <script src> tags the map then stayed OFFLINE until the next restart. startMap() loads them itself and,
+  // on any failure, tries again after CFG.mapRetryMs or as soon as the browser reports it is online.
+  let mapBusy = false, mapRetry = null;
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = src;
+      s.onload = resolve;
+      s.onerror = () => { s.remove(); reject(new Error("map libraries not loaded (offline?)")); };
+      document.head.appendChild(s);
+    });
+  }
+  function startMap() {
+    clearTimeout(mapRetry);
+    if (mapBusy || (mapStatus && mapStatus.ok)) return;
+    mapBusy = true;
+    (async () => {
+      if (typeof d3 === "undefined") await loadScript(CFG.url.d3);
+      if (typeof topojson === "undefined") await loadScript(CFG.url.topojson);
+      await initMap();
+    })()
+      .then(() => {
+        mapStatus = { ok: true, at: Date.now() };
+        const box = $("#mapOffline");
+        if (box) box.remove();
+      })
+      .catch((e) => {
+        mapStatus = { ok: false, at: 0, err: e.message };
+        let box = $("#mapOffline");
+        if (!box) {
+          $("#mapWrap").insertAdjacentHTML("beforeend", `<div class="offline" id="mapOffline"></div>`);
+          box = $("#mapOffline");
+        }
+        box.textContent = "MAP OFFLINE · " + e.message + " · RETRY " + Math.round(CFG.mapRetryMs / 60e3) + "M";
+        mapRetry = setTimeout(startMap, CFG.mapRetryMs);
+      })
+      .finally(() => { mapBusy = false; renderStatus(); });
+  }
+
   async function initMap() {
     if (typeof d3 === "undefined" || typeof topojson === "undefined") throw new Error("map libraries not loaded (offline?)");
     let topo = store.get("gw.land110m");
@@ -467,6 +513,22 @@ body { font-size: clamp(11px, .8vw, 14px); line-height: 1.4; letter-spacing: .02
     }
     map.land = topojson.feature(topo, topo.objects.land);
     drawMap();
+    // Plates are decoration (only in profiles with plates: true): if they fail, the map still counts as OK
+    // and the next page load tries again.
+    if (PROFILE.plates) loadPlates()
+      .then((p) => { map.plates = p; drawMap(); })
+      .catch((e) => console.warn("plate boundaries not loaded:", e.message));
+  }
+
+  // 241 boundary segments, cached once with coordinates rounded to 0.1 deg (about 0.3 px at this map size).
+  async function loadPlates() {
+    let lines = store.get("gw.plates");
+    if (!lines) {
+      const gj = await getJSON(CFG.url.plates, 30000, "default");
+      lines = gj.features.map((f) => f.geometry.coordinates.map(([x, y]) => [Math.round(x * 10) / 10, Math.round(y * 10) / 10]));
+      store.set("gw.plates", lines);
+    }
+    return { type: "MultiLineString", coordinates: lines };
   }
 
   const inBox = (p) => p && map.box && p[0] >= map.box.x0 && p[0] <= map.box.x1 && p[1] >= map.box.y0 && p[1] <= map.box.y1;
@@ -511,6 +573,10 @@ body { font-size: clamp(11px, .8vw, 14px); line-height: 1.4; letter-spacing: .02
     ctx.beginPath(); ctx.rect(x0, y0, x1 - x0, y1 - y0); ctx.clip();
     ctx.strokeStyle = "rgba(79, 209, 232, .22)"; ctx.lineWidth = 1;
     ctx.beginPath(); d3.geoPath(proj, ctx)(map.land); ctx.stroke();
+    if (map.plates) {
+      ctx.strokeStyle = "rgba(190, 190, 190, .22)"; ctx.lineWidth = 1;
+      ctx.beginPath(); d3.geoPath(proj, ctx)(map.plates); ctx.stroke();
+    }
     ctx.restore();
 
     const step = Math.max(5, Math.round((x1 - x0) / 160));
@@ -841,7 +907,7 @@ body { font-size: clamp(11px, .8vw, 14px); line-height: 1.4; letter-spacing: .02
     log.scrollTop += Number(b.dataset.dir) * page; // instant: smooth scrollBy dropped calls in testing, and costs frames
   }));
   document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
-  window.addEventListener("online", () => tick());          // back online: refresh status + run any overdue sync
+  window.addEventListener("online", () => { tick(); startMap(); }); // back online: refresh status, run overdue syncs, retry a failed map
   window.addEventListener("offline", () => renderStatus()); // uplink LOST shows immediately
   window.addEventListener("resize", debounce(() => { hideTip(); drawMap(); fitRight(); }, 250));
 
@@ -858,13 +924,7 @@ body { font-size: clamp(11px, .8vw, 14px); line-height: 1.4; letter-spacing: .02
   shiftPixels(new Date());
   renderData();
   tick();
-  initMap()
-    .then(() => { mapStatus = { ok: true, at: Date.now() }; })
-    .catch((e) => {
-      mapStatus = { ok: false, at: 0, err: e.message };
-      $("#mapWrap").insertAdjacentHTML("beforeend", `<div class="offline">MAP OFFLINE · ${esc(e.message)}</div>`);
-    })
-    .finally(() => renderStatus());
+  startMap();
 })();
 </script>
 </body>
